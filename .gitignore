@@ -3,4 +3,10 @@
 __pycache__/
 *.pyc
 artifacts/
-data/
+
+# Raw data (videos, master table) is NOT distributed -- obtain it separately and drop it in
+# data/. The folder is kept in the repo (.gitkeep) and the gender labels are tracked, since
+# the TAPPFL/attack code needs them to run.
+data/*
+!data/.gitkeep
+!data/participant_genders_manual.csv
