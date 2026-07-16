@@ -1,23 +1,30 @@
 """
 Attribute Inference Attack: predict participant gender from VideoMAE representations.
 
-Design (per-clip linear probe):
+Design (PARTICIPANT-BASED probe):
   1. Load trained VideoMAE checkpoint; hook the backbone to capture features.
   2. Run EVERY action clip through the model (no_grad) -> (N_clips, 768) features.
      Each participant contributes ~8 action clips; we keep them as individual
      probe samples (we do NOT mean-pool to one vector per participant).
   3. Tag each clip with its gender label and its model split (train / val / test).
-  4. Two independent probe experiments, each with its own random stratified
-     70/30 clip split:
+  4. Two independent probe experiments:
         - SEEN     : clips from the model's training-split participants.
         - HELD-OUT : clips from the model's val + test participants.
      Comparing the two tells us whether gender is decodable for identities the
      model saw during training versus identities it never saw.
-  5. Each experiment trains a 3-layer tapered MLP probe (768->512->256->128->2)
-     with an inner-CV grid search, and reports test metrics.
+  5. Each experiment runs a logistic-regression probe (the same attacker used in-run by
+     tappfl_train.probe_gender_seen) under LEAVE-ONE-PARTICIPANT-OUT: for each person,
+     train on all the others and predict theirs. Strongest attacker, deterministic, and
+     every participant is tested exactly once. Uncertainty = bootstrap CI over
+     PARTICIPANTS; a weak-attacker split is reported alongside for context.
   6. Save plots (ROC, confusion matrices, t-SNE) + JSON.
 
-
+Why participant-grouped: gender is constant per person, so a clip-level split lets the
+probe memorize IDENTITY and read gender off it -- inflating leakage (0.885 clip-level vs
+0.616 participant-level on the same features). Only the grouped number answers "does the
+representation leak gender for people the attacker hasn't profiled?". It also means the
+effective sample size is the participant count (tens), not the clip count -- hence the
+repeats and the per-participant vote.
 """
 
 import argparse
@@ -42,8 +49,8 @@ from sklearn.metrics import (
     accuracy_score, balanced_accuracy_score, confusion_matrix,
     f1_score, roc_auc_score, roc_curve,
 )
-from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split as sk_tts
-from sklearn.neural_network import MLPClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import LeaveOneGroupOut, StratifiedGroupKFold
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader
 from transformers import VideoMAEForVideoClassification
@@ -56,7 +63,6 @@ ATTACK_DIR = config.OUTPUT_DIR / "attack"
 FEATURE_CACHE_DIR = ATTACK_DIR / "feature_cache"   # stable, reused across runs (keyed by checkpoint)
 GENDER_CSV = config.GENDER_CSV
 EXTRACT_BATCH_SIZE = 8
-TEST_SIZE = 0.30
 
 logger = logging.getLogger("attack")
 
@@ -179,24 +185,86 @@ def extract_clip_features(model, all_ds, device):
 # Linear probe
 # ---------------------------------------------------------------------------
 
-# A single 3-layer tapered MLP probe (768 -> 512 -> 256 -> 128 -> 2).
-# Each entry: (estimator, grid). The MLP architecture is fixed (tapered);
-# the grid only tunes L2 regularization (alpha) so capacity is comparable
-# across the alpha sweep.
-PROBES = {
-    "MLP-3layer": (
-        MLPClassifier(
-            hidden_layer_sizes=(512, 256, 128),
-            activation="relu",
-            solver="adam",
-            early_stopping=True,
-            n_iter_no_change=20,
-            max_iter=1000,
-            random_state=config.SEED,
-        ),
-        {"alpha": [1e-4, 1e-3, 1e-2]},
-    ),
-}
+# Logistic-regression probe -- the SAME attacker the in-run probe in tappfl_train.py uses,
+# so training-time and offline leakage numbers are directly comparable. Name -> C (inverse
+# L2 strength). An MLP probe was tried and, once identity leakage is removed by the
+# participant-grouped split, it recovers no more gender than LR (0.616 vs 0.638 on the same
+# features) -- so the simpler, faster, deterministic probe is used.
+PROBES = {"LogReg": 1.0}
+
+# HEADLINE metric = leave-one-participant-out (LOPO): train on all other participants, test on
+# the held-out one. Privacy is a WORST-CASE property, so the attacker gets the largest possible
+# training set. LOPO is also deterministic (no split randomness) and tests every participant
+# exactly once. Attacker budget dominates the measurement -- on the same undefended encoder:
+#   11 train participants -> 0.574 | 26 -> 0.647 | 52 (LOPO) -> 0.741 balanced accuracy.
+# So starving the attacker understates leakage; LOPO is the number to quote.
+#
+# SECONDARY (weak-attacker sanity check): train on PROBE_TRAIN_FRAC of participants, test on
+# the rest, repeated. Reported for context only -- it systematically understates leakage.
+PROBE_TRAIN_FRAC = 0.20
+N_SPLITS = int(round(1 / PROBE_TRAIN_FRAC))
+N_REPEATS = 10        # repeats with different participant partitions (weak-attacker check)
+N_BOOTSTRAP = 2000    # bootstrap resamples for the participant-level CI on the LOPO estimate
+
+
+def _make_probe(C: float) -> LogisticRegression:
+    """Same probe as tappfl_train.probe_gender_seen, so the two agree."""
+    return LogisticRegression(C=C, max_iter=1000, class_weight="balanced")
+
+
+def _bootstrap_ci_participants(y, pred, subjects, n_boot=N_BOOTSTRAP, seed=config.SEED):
+    """95% CI on balanced accuracy, resampling PARTICIPANTS with replacement. Participants are
+    the effective sample unit (gender is constant per person), so a clip-level CI would be far
+    too optimistic. If the CI excludes 0.50, the representation demonstrably leaks."""
+    rng = np.random.default_rng(seed)
+    subs = np.unique(subjects)
+    idx_by_sub = {s: np.where(subjects == s)[0] for s in subs}
+    boots = []
+    for _ in range(n_boot):
+        pick = rng.choice(subs, len(subs), replace=True)
+        idx = np.concatenate([idx_by_sub[s] for s in pick])
+        if len(np.unique(y[idx])) > 1:
+            boots.append(balanced_accuracy_score(y[idx], pred[idx]))
+    if not boots:
+        return None, None
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return float(lo), float(hi)
+
+
+def _lopo_predictions(X, y, subjects, C):
+    """Leave-one-participant-out: for each participant, train on ALL others and predict theirs.
+    Every clip gets exactly one out-of-fold prediction from the strongest possible attacker."""
+    pred = np.zeros(len(y), dtype=int)
+    prob = np.zeros(len(y), dtype=float)
+    tr_accs = []
+    for tr, te in LeaveOneGroupOut().split(X, y, groups=subjects):
+        sc = StandardScaler().fit(X[tr])
+        clf = _make_probe(C).fit(sc.transform(X[tr]), y[tr])
+        pred[te] = clf.predict(sc.transform(X[te]))
+        prob[te] = clf.predict_proba(sc.transform(X[te]))[:, 1]
+        tr_accs.append(clf.score(sc.transform(X[tr]), y[tr]))
+    return pred, prob, float(np.mean(tr_accs))
+
+
+def _weak_attacker_bal_acc(X, y, subjects, C):
+    """Secondary check: train on PROBE_TRAIN_FRAC of participants, score on the rest, repeated.
+    Returns (mean, std) balanced accuracy over repeats, or (None, None)."""
+    per_repeat = []
+    for r in range(N_REPEATS):
+        sgkf = StratifiedGroupKFold(n_splits=N_SPLITS, shuffle=True, random_state=config.SEED + r)
+        fold = []
+        for big, small in sgkf.split(X, y, groups=subjects):
+            tr, te = small, big          # train on the SMALL fold -> weak attacker
+            if len(np.unique(y[tr])) < 2:
+                continue
+            sc = StandardScaler().fit(X[tr])
+            clf = _make_probe(C).fit(sc.transform(X[tr]), y[tr])
+            fold.append(balanced_accuracy_score(y[te], clf.predict(sc.transform(X[te]))))
+        if fold:
+            per_repeat.append(float(np.mean(fold)))
+    if not per_repeat:
+        return None, None
+    return float(np.mean(per_repeat)), float(np.std(per_repeat))
 
 
 def _eval_metrics(y_te, y_pred, y_prob):
@@ -212,73 +280,88 @@ def _eval_metrics(y_te, y_pred, y_prob):
     }
 
 
+def _subject_vote_accuracy(y, pred, subjects):
+    """Per-PARTICIPANT accuracy: majority-vote each person's clip predictions against their
+    true gender. Participants are the effective sample unit (gender is constant per person)."""
+    subs = np.unique(subjects)
+    correct = [int((pred[subjects == s].mean() > 0.5) == bool(y[subjects == s][0])) for s in subs]
+    return float(np.mean(correct)), int(np.sum(correct)), len(subs)
+
+
 def run_probe_group(X: np.ndarray, y: np.ndarray, subjects: np.ndarray, group_name: str):
     """
-    Random stratified 70/30 clip-level split, train each linear probe, return metrics.
+    PARTICIPANT-BASED attribute-inference probe.
 
-    NOTE: split is by CLIP, not by participant, so a participant's clips may appear
-    in both train and test (identity leakage — see module docstring).
+    Every clip of a participant stays in the same fold, so the probe is always tested on
+    people it has never seen. This measures whether GENDER generalizes across identities --
+    the actual attribute-leakage question. A clip-level split instead lets the probe memorize
+    identity and badly inflates leakage (measured on the same features: 0.885 clip-level vs
+    0.616 participant-level).
+
+    HEADLINE = leave-one-participant-out: for each participant, train on ALL others and predict
+    theirs. Privacy is worst-case, so the attacker gets the biggest training set it can; LOPO is
+    also deterministic and tests every participant exactly once. Uncertainty is a bootstrap CI
+    over PARTICIPANTS (the effective sample unit) -- if the CI excludes 0.50, it demonstrably
+    leaks. A weak-attacker check (train on PROBE_TRAIN_FRAC of participants) is also reported,
+    since attacker budget dominates: 11 train -> 0.574, 26 -> 0.647, 52 (LOPO) -> 0.741.
     """
     n = len(y)
-    n_male = int(y.sum())
-    n_female = int((y == 0).sum())
     n_participants = len(set(subjects))
-
-    tr_idx, te_idx = sk_tts(
-        np.arange(n), test_size=TEST_SIZE,
-        stratify=y, random_state=config.SEED,
-    )
-    X_tr, X_te = X[tr_idx], X[te_idx]
-    y_tr, y_te = y[tr_idx], y[te_idx]
 
     logger.info(f"\n{'='*64}")
     logger.info(f"  GROUP: {group_name}")
     logger.info(f"  {n_participants} participants  |  {n} clips "
-          f"(male={n_male}, female={n_female})")
-    logger.info(f"  probe-train: {len(tr_idx)} clips   probe-test: {len(te_idx)} clips")
+                f"(male={int(y.sum())}, female={int((y == 0).sum())})")
+    logger.info(f"  headline: leave-one-participant-out ({n_participants - 1} train / 1 test, "
+                f"x{n_participants} folds, deterministic)")
     logger.info(f"{'='*64}")
 
-    scaler = StandardScaler()
-    X_tr_s = scaler.fit_transform(X_tr)
-    X_te_s = scaler.transform(X_te)
-
-    inner_cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=config.SEED)
     results = {}
+    for clf_name, C in PROBES.items():
+        logger.info(f"\n  [{clf_name}]  C={C}")
 
-    for clf_name, (clf, param_grid) in PROBES.items():
-        logger.info(f"\n  [{clf_name}]")
-        gs = GridSearchCV(clf, param_grid, cv=inner_cv,
-                          scoring="balanced_accuracy", n_jobs=-1)
-        gs.fit(X_tr_s, y_tr)
-        train_acc = gs.score(X_tr_s, y_tr)
-        y_pred = gs.predict(X_te_s)
-        y_prob = gs.predict_proba(X_te_s)[:, 1]
-        m = _eval_metrics(y_te, y_pred, y_prob)
+        # ── HEADLINE: leave-one-participant-out ──
+        pred, prob, tr_acc = _lopo_predictions(X, y, subjects, C)
+        m = _eval_metrics(y, pred, prob)
+        lo, hi = _bootstrap_ci_participants(y, pred, subjects)
+        vote_acc, vote_n, vote_tot = _subject_vote_accuracy(y, pred, subjects)
+        majority = float(max(y.mean(), 1 - y.mean()))
+        significant = bool(lo is not None and lo > 0.5)
 
-        logger.info(f"    best params : {gs.best_params_}")
-        logger.info(f"    inner CV bal-acc : {gs.best_score_:.3f}")
-        logger.info(f"    train acc   : {train_acc:.3f}")
-        auc = m["auc_roc"] if m["auc_roc"] is not None else float("nan")
-        logger.info(f"    test  acc   : {m['accuracy']:.3f}  bal-acc={m['balanced_accuracy']:.3f}"
-              f"  AUC={auc:.3f}  F1={m['f1_macro']:.3f}")
+        # ── SECONDARY: weak attacker (starved training set) ──
+        weak_ba, weak_sd = _weak_attacker_bal_acc(X, y, subjects, C)
 
-        # Per-epoch training curve from the refit best estimator (MLP only).
-        best = gs.best_estimator_
-        loss_curve = [float(v) for v in getattr(best, "loss_curve_", [])]
-        val_scores = [float(v) for v in getattr(best, "validation_scores_", [])]
+        auc_s = f"{m['auc_roc']:.3f}" if m["auc_roc"] is not None else "nan"
+        ci_s = f"[{lo:.3f}, {hi:.3f}]" if lo is not None else "[n/a]"
+        logger.info(f"    train acc            : {tr_acc:.3f}")
+        logger.info(f"    LOPO acc             : {m['accuracy']:.3f}")
+        logger.info(f"    LOPO bal-acc         : {m['balanced_accuracy']:.3f}  95%CI {ci_s}   "
+                    f"(majority={majority:.3f}, chance=0.500)")
+        logger.info(f"    LOPO AUC             : {auc_s}   F1={m['f1_macro']:.3f}")
+        logger.info(f"    per-participant vote : {vote_n}/{vote_tot} correct ({vote_acc:.3f})")
+        logger.info(f"    -> {'LEAKS (CI excludes chance)' if significant else 'n.s. (CI covers chance)'}")
+        if weak_ba is not None:
+            logger.info(f"    [weak attacker, {int(PROBE_TRAIN_FRAC*100)}% of participants: "
+                        f"bal-acc={weak_ba:.3f} +/- {weak_sd:.3f} -- understates leakage]")
 
         results[clf_name] = {
             **m,
-            "best_params": gs.best_params_,
-            "inner_cv_balanced_accuracy": float(gs.best_score_),
-            "train_accuracy": float(train_acc),
-            "loss_curve": loss_curve,
-            "validation_scores": val_scores,
+            "ci95_low": lo,
+            "ci95_high": hi,
+            "significant_vs_chance": significant,
+            "best_params": {"C": C},
+            "train_accuracy": tr_acc,
+            "loss_curve": [],            # LogisticRegression has no per-epoch curve
+            "validation_scores": [],
             "n_participants": n_participants,
             "n_clips": n,
-            "n_probe_train": int(len(tr_idx)),
-            "n_probe_test": int(len(te_idx)),
-            "majority_baseline": float(max(y.mean(), 1 - y.mean())),
+            "per_participant_vote_accuracy": vote_acc,
+            "weak_attacker_bal_acc": weak_ba,
+            "weak_attacker_bal_acc_std": weak_sd,
+            "weak_attacker_train_frac": PROBE_TRAIN_FRAC,
+            "split": "leave-one-participant-out (headline); fractional participant split "
+                     "reported as a weak-attacker check",
+            "majority_baseline": majority,
         }
 
     return results
@@ -301,7 +384,7 @@ def plot_roc_curves(group_results: dict, save_path: Path):
         ax.plot([0, 1], [0, 1], "k--", lw=1, label="Chance (0.500)")
         ax.set_xlabel("False Positive Rate")
         ax.set_ylabel("True Positive Rate")
-        ax.set_title(f"Gender Inference — {group}\n(per-clip, random 70/30 split)")
+        ax.set_title(f"Gender Inference — {group}\n(participant-grouped CV, pooled out-of-fold)")
         ax.legend(loc="lower right")
         ax.set_xlim([0, 1]); ax.set_ylim([0, 1.02])
     plt.tight_layout()
@@ -399,20 +482,24 @@ def plot_tsne(X: np.ndarray, y: np.ndarray, group_flag: np.ndarray, save_path: P
 def print_summary(group_results: dict):
     width = 78
     logger.info("\n" + "=" * width)
-    logger.info("ATTRIBUTE INFERENCE ATTACK — SUMMARY (per-clip linear probe)")
+    logger.info("ATTRIBUTE INFERENCE ATTACK — SUMMARY (participant-grouped logistic probe)")
     logger.info("=" * width)
-    logger.info("NOTE: random clip-level split — same participant may appear in train & test,")
-    logger.info("      so metrics include identity leakage (see module docstring).")
-    hdr = (f"  {'Group':<20}{'Probe':<14}{'Acc':>7}{'BalAcc':>8}"
-           f"{'AUC':>7}{'F1':>7}{'Base':>7}{'TrAcc':>7}")
+    logger.info("NOTE: participant-grouped CV — a person's clips never span train/test, so")
+    logger.info("      these measure gender generalization, not identity memorization.")
+    logger.info("      Effective n = participants, not clips; see per-participant vote.")
+    hdr = (f"  {'Group':<20}{'Probe':<10}{'BalAcc':>8}{'95% CI':>17}"
+           f"{'AUC':>7}{'Base':>7}{'Vote':>7}  Leaks?")
     logger.info("\n" + hdr)
     logger.info("  " + "-" * (len(hdr) - 2))
     for group, results in group_results.items():
         for clf_name, res in results.items():
             auc = res["auc_roc"] if res["auc_roc"] is not None else float("nan")
-            logger.info(f"  {group:<20}{clf_name:<14}{res['accuracy']:7.3f}"
-                  f"{res['balanced_accuracy']:8.3f}{auc:7.3f}{res['f1_macro']:7.3f}"
-                  f"{res['majority_baseline']:7.3f}{res['train_accuracy']:7.3f}")
+            ci = (f"[{res['ci95_low']:.3f},{res['ci95_high']:.3f}]"
+                  if res.get("ci95_low") is not None else "[n/a]")
+            leaks = "YES" if res.get("significant_vs_chance") else "n.s."
+            logger.info(f"  {group:<20}{clf_name:<10}{res['balanced_accuracy']:8.3f}{ci:>17}"
+                  f"{auc:7.3f}{res['majority_baseline']:7.3f}"
+                  f"{res['per_participant_vote_accuracy']:7.3f}  {leaks}")
     logger.info("=" * width)
 
 
@@ -461,7 +548,7 @@ def main():
         "checkpoint_val_acc": float(ckpt["val_acc"]),
         "model": config.MODEL_NAME,
         "extract_batch_size": EXTRACT_BATCH_SIZE,
-        "test_size": TEST_SIZE,
+        "probe_cv": f"leave-one-participant-out (headline) + {int(PROBE_TRAIN_FRAC*100)}% weak-attacker check",
         "seed": config.SEED,
     }
     with open(run_dir / "config.json", "w") as f:
@@ -514,8 +601,11 @@ def main():
 
     # Save JSON (omit raw per-sample arrays)
     json_out = {
-        "split_note": "Random clip-level split; same participant may appear in "
-                      "probe-train and probe-test (identity leakage included).",
+        "split_note": "Leave-one-participant-out (headline): train on all other participants, "
+                      "predict the held-out one -- strongest attacker, deterministic, no "
+                      "identity leakage. 95% CI bootstrapped over participants; if it "
+                      "excludes 0.50 the representation demonstrably leaks. A weak-attacker "
+                      "fractional split is reported alongside and understates leakage.",
         "groups": {
             group: {
                 clf: {k: v for k, v in res.items()
@@ -533,7 +623,8 @@ def main():
     # Plots
     plot_roc_curves(group_results, run_dir / "roc_curves.png")
     plot_confusion_matrices(group_results, run_dir / "confusion_matrices.png")
-    plot_mlp_training_curves(group_results, run_dir / "mlp_training_curves.png")
+    if any(res.get("loss_curve") for r in group_results.values() for res in r.values()):
+        plot_mlp_training_curves(group_results, run_dir / "mlp_training_curves.png")
     group_flag = seen_mask.astype(int)  # 1 = seen, 0 = held-out
     plot_tsne(X_all, y_all, group_flag, run_dir / "feature_tsne.png")
 

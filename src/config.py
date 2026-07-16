@@ -74,27 +74,37 @@ FL_CLIENT_FRACTION = 1.0           # 1.0 = full participation (all clients each 
 FL_CLIENT_BATCH_SIZE = BATCH_SIZE
 FED_OUTPUT_DIR = OUTPUT_DIR / "FL_results"   # each run gets its own timestamped subfolder
 
-# ---------------------------------------------------------------------------
-# TAPPFL: task-agnostic privacy-preserving federated learning
-# The VideoMAE backbone (Feature Extractor f_Theta) is adversarially adapted so its
-# 768-d representation z hides a sensitive attribute u (participant gender) while
-# retaining task-relevant information about the input x. Only the backbone is
-# FedAvg'd; the action head (decoder) stays frozen, and the privacy net g_Psi /
-# MI estimator h_Omega are federation-shared and never communicated to the server.
-# ---------------------------------------------------------------------------
+
 GENDER_CSV = DATA_DIR / "participant_genders_manual.csv"   # Subject -> {male, female}
 TAPPFL_OUTPUT_DIR = OUTPUT_DIR / "TAPPFL_results"          # one timestamped subfolder per run
 
+# Follows the original TAPPFL local minimax (github.com/TAPPFL/TAPPFL): per batch, one
+# feature-extractor update on total_loss = -lambda*L_adv + (1-lambda)*L_JSD, one adversary
+# update (CE on the true private label), and one MI-estimator update -- no warm-up and no
+# repeated adversary steps. lambda WEIGHTS THE PRIVACY (adversarial) TERM: lambda=1 => pure
+# privacy (original default), lambda=0 => pure utility. FedAvg is uniform.
 TAPPFL_K = 2                 # number of sensitive-attribute classes (binary gender)
 TAPPFL_ROUNDS = 30           # federated rounds (R)
-TRADEOFF_LAMBDA = 0.5        # privacy<->utility trade-off (lambda): 1=utility only, 0=privacy only
-K_ADV_STEPS = 2              # adversary (g_Psi) gradient steps per FE step
-ADV_LR_MULT = 5.0            # g_Psi / h_Omega LR multiplier over the FE LR
-W_WARMUP = 50                # adversary warm-up gradient steps per client (FE frozen)
-# Spec default is 1e-3, but this VideoMAE backbone was fine-tuned at LR_BACKBONE=5e-6,
-# so 1e-3 destroys utility in a single round. 5e-5 (~10x native) keeps the adversarial
-# signal effective while preserving the pretrained representation. Tune per --lambda.
-TAPPFL_LR_INIT = 5e-5        # FE learning rate (adversary base LR = this * ADV_LR_MULT)
-TAPPFL_CLIP = 10.0           # gradient clipping L2 norm for all networks
-LABEL_SMOOTH = 0.1           # label smoothing used for g_Psi updates (Step B / warm-up)
+TAPPFL_LOCAL_EPOCHS = 5      # local epochs per client per round (original uses local_ep=10)
+TRADEOFF_LAMBDA = 0.5        # lambda: weight on the privacy term (1=pure privacy, 0=pure utility)
+# Original trains fe/adv/mi all at lr=0.01 from scratch. Here the FE is a *fine-tuned*
+# VideoMAE, so it keeps a small LR; the from-scratch adversary/MI use a higher LR.
+TAPPFL_LR_INIT = 5e-5        # FE (backbone) learning rate
+TAPPFL_ADV_LR = 1e-3         # adversary g_Psi and MI estimator h_Omega learning rate
+TAPPFL_CLIP = 10.0           # gradient clipping L2 norm for all networks (stability guard)
 TAPPFL_X_POOL = 16           # spatial side S of the pooled-pixel x surrogate (3*S*S = x dim)
+# Cross-client gender-balanced replay buffer for the shared adversary g_Psi. Because each
+# client is single-gender, training g_Psi on the current client alone makes it forget across
+# clients (adv stuck at chance). Sampling a class-balanced batch from a buffer of recent z
+# keeps g_Psi a competent gender classifier, so the FE gets a coherent "remove gender" signal.
+TAPPFL_BUFFER_CAP = 256      # per-class capacity of the (z, gender) replay buffer
+# Adversary relaunch: fooling one fixed g_Psi does NOT remove the attribute (a fresh probe
+# still recovers it). So every N rounds we re-initialize g_Psi and re-train it to competence
+# on the buffer BEFORE the encoder trains against it -> the encoder must beat a fresh attacker
+# each round, aligning training with the fresh-probe evaluation.
+TAPPFL_ADV_RESET_EVERY = 1      # re-initialize + re-warm g_Psi every N rounds (0 = never)
+TAPPFL_ADV_WARMUP_STEPS = 300   # steps to train a freshly relaunched g_Psi on the buffer
+# Utility is measured by retraining a fresh head on the FROZEN encoder (centrally, on the
+# training subjects) -> test action accuracy. This measures task info retained in z, not the
+# fit of a stale head. Privacy (gender leakage) is measured on the TRAINING (seen) clients.
+TAPPFL_UTIL_HEAD_EPOCHS = 150   # epochs to train the fresh MLP utility head on frozen z
