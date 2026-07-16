@@ -2,7 +2,7 @@
 
 Video action recognition on in-car naturalistic driving footage, with a federated-learning
 setup and a **TAPPFL** privacy defense that stops the learned representation from leaking
-participant **gender**.
+participant sensitive attribure e.g.  **gender**.
 
 - **Task:** classify 8 in-car actions from short video clips.
 - **Model:** VideoMAE (`MCG-NJU/videomae-base`) — 16 frames @ 224×224 → 768-d clip
@@ -120,21 +120,6 @@ Both metrics **freeze the encoder** and train a fresh probe on the 768-d `z`:
   under **leave-one-participant-out**: for each person, train on all the others and predict
   theirs. Report **balanced accuracy** with a 95% CI bootstrapped over *participants*.
 
-Baselines: gender majority ≈ 0.548, chance = 0.50. Leakage → 0.50 means gender is no longer
-decodable; if the CI excludes 0.50 the representation demonstrably leaks.
 
-Two measurement traps this codebase is built to avoid — both badly distort the result:
 
-1. **Never split by clip.** Gender is constant per person, so a clip-level split lets the probe
-   memorize *identity* and read gender off it: **0.885 clip-level vs 0.616 participant-level**
-   on the very same features. Always group by participant.
-2. **Don't starve the attacker.** Privacy is a *worst-case* property, and measured leakage
-   scales with the attacker's training set — on one undefended encoder:
-   **11 train participants → 0.574, 26 → 0.647, 52 (LOPO) → 0.741.** LOPO is the number to
-   quote; the fractional split is reported only as a weak-attacker check.
 
-Also note the effective sample size is the **participant count** (tens), not the clip count
-(hundreds) — hence the participant-level bootstrap CI and the per-participant majority vote.
-
-Checkpoints are selected in-run by `utility − leakage`, using a cheaper single-split logistic
-probe (`tappfl_train.probe_gender_seen`); quote `attack_inference.py` for reported numbers.
